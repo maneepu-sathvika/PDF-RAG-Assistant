@@ -6,6 +6,7 @@ import hashlib
 import chromadb
 import re
 import io
+import shutil
 
 import pymupdf
 import pytesseract
@@ -24,6 +25,10 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
 
 
+# --------------------------------
+# ENVIRONMENT CONFIGURATION
+# --------------------------------
+
 load_dotenv()
 
 st.set_page_config(
@@ -31,21 +36,50 @@ st.set_page_config(
     layout="wide"
 )
 
+
 # --------------------------------
 # OCR VERSION
 # --------------------------------
 
-OCR_VERSION = "multi-pass-table-ocr-2"
+OCR_VERSION = "multi-pass-table-ocr-2-cloud"
 
 
 # --------------------------------
 # TESSERACT CONFIGURATION
+# WINDOWS AND LINUX SUPPORT
 # --------------------------------
 
-tesseract_path = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+def configure_tesseract():
 
-if os.path.exists(tesseract_path):
-    pytesseract.pytesseract.tesseract_cmd = tesseract_path
+    # First, check whether Tesseract is available
+    # through the system PATH.
+    tesseract_executable = shutil.which("tesseract")
+
+    if tesseract_executable:
+
+        pytesseract.pytesseract.tesseract_cmd = (
+            tesseract_executable
+        )
+
+        return True
+
+    # Windows installation path.
+    windows_tesseract_path = (
+        r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+    )
+
+    if os.path.exists(windows_tesseract_path):
+
+        pytesseract.pytesseract.tesseract_cmd = (
+            windows_tesseract_path
+        )
+
+        return True
+
+    return False
+
+
+TESSERACT_AVAILABLE = configure_tesseract()
 
 
 # --------------------------------
@@ -65,6 +99,7 @@ if "pdf_hash" not in st.session_state:
 
 @st.cache_resource
 def load_embeddings():
+
     return HuggingFaceEmbeddings(
         model_name="sentence-transformers/all-MiniLM-L6-v2"
     )
@@ -76,11 +111,39 @@ def load_embeddings():
 
 @st.cache_resource
 def load_llm(api_key):
+
     return ChatGroq(
         model="openai/gpt-oss-120b",
         temperature=0,
         api_key=api_key
     )
+
+
+# --------------------------------
+# GET GROQ API KEY
+# LOCAL .ENV + STREAMLIT CLOUD
+# --------------------------------
+
+def get_groq_api_key():
+
+    # First, check local environment variables.
+    api_key = os.getenv("GROQ_API_KEY")
+
+    if api_key:
+        return api_key
+
+    # If unavailable, check Streamlit Cloud Secrets.
+    try:
+
+        api_key = st.secrets["GROQ_API_KEY"]
+
+        if api_key:
+            return str(api_key)
+
+    except Exception:
+        pass
+
+    return None
 
 
 # --------------------------------
@@ -344,93 +407,105 @@ def extract_pdf_pages(pdf_path):
     extracted_pages = []
     ocr_page_numbers = []
 
-    for page_index, page in enumerate(pdf_document):
+    try:
 
-        page_text = page.get_text("text").strip()
+        for page_index, page in enumerate(pdf_document):
 
-        if len(page_text) < 40:
+            page_text = page.get_text("text").strip()
 
-            # Render at a higher resolution.
-            pixmap = page.get_pixmap(
-                matrix=pymupdf.Matrix(350 / 72, 350 / 72),
-                alpha=False
+            if len(page_text) < 40:
+
+                if not TESSERACT_AVAILABLE:
+
+                    raise RuntimeError(
+                        "Tesseract OCR is not installed or could not "
+                        "be located. Install Tesseract OCR and restart "
+                        "the application."
+                    )
+
+                # Render at a higher resolution.
+                pixmap = page.get_pixmap(
+                    matrix=pymupdf.Matrix(350 / 72, 350 / 72),
+                    alpha=False
+                )
+
+                image_bytes = pixmap.tobytes("png")
+
+                original_image = Image.open(
+                    io.BytesIO(image_bytes)
+                ).convert("RGB")
+
+                # Create two OCR image versions.
+                grayscale_image = ImageOps.grayscale(
+                    original_image
+                )
+
+                grayscale_image = ImageOps.autocontrast(
+                    grayscale_image
+                )
+
+                processed_image = preprocess_image(
+                    original_image
+                )
+
+                # Pass 1: Normal paragraph recognition.
+                paragraph_text = pytesseract.image_to_string(
+                    processed_image,
+                    lang="eng",
+                    config="--oem 3 --psm 6"
+                ).strip()
+
+                structured_text = extract_structured_ocr(
+                    processed_image,
+                    psm=6
+                )
+
+                # Pass 2: Sparse text and table recognition.
+                sparse_text = pytesseract.image_to_string(
+                    grayscale_image,
+                    lang="eng",
+                    config="--oem 3 --psm 11"
+                ).strip()
+
+                # Pass 3: Coordinate-based row reconstruction.
+                coordinate_text = extract_coordinate_rows(
+                    grayscale_image
+                )
+
+                # Pass 4: Alternate page segmentation.
+                alternate_text = pytesseract.image_to_string(
+                    grayscale_image,
+                    lang="eng",
+                    config="--oem 3 --psm 4"
+                ).strip()
+
+                # Combine the OCR results.
+                combined_ocr = merge_ocr_texts(
+                    paragraph_text,
+                    structured_text,
+                    sparse_text,
+                    coordinate_text,
+                    alternate_text
+                )
+
+                if combined_ocr.strip():
+                    page_text = combined_ocr
+
+                ocr_page_numbers.append(page_index + 1)
+
+            page_document = Document(
+                page_content=page_text,
+                metadata={
+                    "page": page_index,
+                    "source": pdf_path
+                }
             )
 
-            image_bytes = pixmap.tobytes("png")
+            extracted_pages.append(page_document)
 
-            original_image = Image.open(
-                io.BytesIO(image_bytes)
-            ).convert("RGB")
+    finally:
 
-            # Create two OCR image versions.
-            grayscale_image = ImageOps.grayscale(
-                original_image
-            )
-
-            grayscale_image = ImageOps.autocontrast(
-                grayscale_image
-            )
-
-            processed_image = preprocess_image(
-                original_image
-            )
-
-            # Pass 1: Normal paragraph recognition.
-            paragraph_text = pytesseract.image_to_string(
-                processed_image,
-                lang="eng",
-                config="--oem 3 --psm 6"
-            ).strip()
-
-            structured_text = extract_structured_ocr(
-                processed_image,
-                psm=6
-            )
-
-            # Pass 2: Sparse text and table recognition.
-            sparse_text = pytesseract.image_to_string(
-                grayscale_image,
-                lang="eng",
-                config="--oem 3 --psm 11"
-            ).strip()
-
-            # Pass 3: Coordinate-based row reconstruction.
-            coordinate_text = extract_coordinate_rows(
-                grayscale_image
-            )
-
-            # Pass 4: Alternate page segmentation.
-            alternate_text = pytesseract.image_to_string(
-                grayscale_image,
-                lang="eng",
-                config="--oem 3 --psm 4"
-            ).strip()
-
-            # Combine the OCR results.
-            combined_ocr = merge_ocr_texts(
-                paragraph_text,
-                structured_text,
-                sparse_text,
-                coordinate_text,
-                alternate_text
-            )
-
-            if combined_ocr.strip():
-                page_text = combined_ocr
-
-            ocr_page_numbers.append(page_index + 1)
-
-        page_document = Document(
-            page_content=page_text,
-            metadata={
-                "page": page_index,
-                "source": pdf_path
-            }
-        )
-
-        extracted_pages.append(page_document)
-
-    pdf_document.close()
+        pdf_document.close()
 
     return extracted_pages, ocr_page_numbers
 
@@ -485,13 +560,30 @@ with st.sidebar:
 # INITIALIZE GROQ
 # --------------------------------
 
-groq_api_key = os.getenv("GROQ_API_KEY")
+groq_api_key = get_groq_api_key()
 
 if not groq_api_key:
-    st.error("Groq API key not found. Check your .env file.")
+
+    st.error(
+        "Groq API key not found. "
+        "For local use, add GROQ_API_KEY to your .env file. "
+        "For Streamlit Cloud, configure GROQ_API_KEY "
+        "in the app Secrets settings."
+    )
+
     st.stop()
 
-llm = load_llm(groq_api_key)
+try:
+
+    llm = load_llm(groq_api_key)
+
+except Exception as e:
+
+    st.error(
+        f"Unable to initialize Groq LLM: {e}"
+    )
+
+    st.stop()
 
 
 # --------------------------------
