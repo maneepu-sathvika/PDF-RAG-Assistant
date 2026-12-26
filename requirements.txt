@@ -1,0 +1,15 @@
+streamlit
+pymupdf
+pytesseract
+Pillow
+chromadb
+python-dotenv
+langchain
+langchain-community
+langchain-core
+langchain-text-splitters
+langchain-huggingface
+langchain-chroma
+langchain-groq
+sentence-transformers
+rank-bm25
