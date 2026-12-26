@@ -2,6 +2,13 @@
 
 An intelligent PDF Question Answering application built using Retrieval-Augmented Generation (RAG). It allows users to upload PDF documents and ask questions based on their content.
 
+## Live Demo
+
+**Try the application here:**  
+[PDF RAG Assistant – Streamlit App](https://pdf-rag-assistant-czy6rjfoy8cdmkrbvhemqb.streamlit.app/)
+
+Upload a PDF and ask questions about its contents using AI-powered document retrieval and question answering.
+
 ## Features
 
 - PDF document upload and text extraction
